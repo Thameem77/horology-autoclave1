@@ -36,6 +36,47 @@ function configureCanvas() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 
+// Metallic platforms (shared by rendering and collision)
+const PLATFORMS = [
+  { x: 140, y: 275, w: 220, h: 22 }, // Left raised catwalk
+  { x: 600, y: 275, w: 220, h: 22 }, // Right raised catwalk
+  { x: 330, y: 345, w: 300, h: 24 }, // Central sterilization bay deck
+  { x: 110, y: 422, w: 740, h: 20 }, // Lower vault floor
+];
+
+// Solid boundary walls (left & right vertical steam pipe columns)
+const WALLS = [
+  { x: 112, y: 110, w: 16, h: 312 }, // Left steam pipe column
+  { x: 832, y: 110, w: 16, h: 312 }, // Right steam pipe column
+];
+
+const SOLID_OBJECTS = [...PLATFORMS, ...WALLS];
+
+// Physics constants
+const GRAVITY = 1350;
+const MOVE_SPEED = 260;
+const JUMP_SPEED = -540;
+
+// Input state
+const keys = {
+  left: false,
+  right: false,
+  jump: false,
+};
+
+// Player sprite state (brass clockwork technician)
+const player = {
+  x: 465,
+  y: 295,
+  w: 30,
+  h: 48,
+  vx: 0,
+  vy: 0,
+  facing: 1, // 1 = right, -1 = left
+  onGround: false,
+  walkCycle: 0,
+};
+
 // Game state
 const state = {
   elapsedTime: 0,
@@ -43,7 +84,56 @@ const state = {
   rafId: null,
   gearAngle: 0,
   steamParticles: [],
+  pressure: 35, // 0..100 autoclave pressure
+  hoveredValveId: null,
 };
+
+// Interactive steam valves cycling: 0 = CLOSED, 1 = LOW, 2 = HIGH
+const VALVE_LEVEL_LABELS = ["CLOSED", "LOW", "HIGH"];
+const VALVES = [
+  { id: "intake", label: "INTAKE", x: 205, y: 242, r: 22, level: 0, angle: 0, targetAngle: 0, effect: 1 },
+  { id: "vent", label: "VENT", x: 755, y: 242, r: 22, level: 0, angle: 0, targetAngle: 0, effect: -1 },
+  { id: "boost", label: "BOOST", x: 480, y: 392, r: 20, level: 0, angle: 0, targetAngle: 0, effect: 0.65 },
+];
+
+function cycleValve(valve) {
+  valve.level = (valve.level + 1) % 3;
+  valve.targetAngle += (Math.PI * 2) / 3;
+}
+
+function getCanvasPoint(event) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: ((event.clientX - rect.left) / rect.width) * GAME_WIDTH,
+    y: ((event.clientY - rect.top) / rect.height) * GAME_HEIGHT,
+  };
+}
+
+function findValveAt(x, y, extraRadius = 8) {
+  for (const v of VALVES) {
+    const dx = x - v.x;
+    const dy = y - v.y;
+    if (dx * dx + dy * dy <= (v.r + extraRadius) * (v.r + extraRadius)) {
+      return v;
+    }
+  }
+  return null;
+}
+
+function findNearestValveToPlayer(maxDist = 64) {
+  const px = player.x + player.w / 2;
+  const py = player.y + player.h / 2;
+  let best = null;
+  let bestDist = maxDist;
+  for (const v of VALVES) {
+    const d = Math.hypot(px - v.x, py - v.y);
+    if (d < bestDist) {
+      bestDist = d;
+      best = v;
+    }
+  }
+  return best;
+}
 
 // Seed gentle steam wisps rising from the valve vents
 function initSteam() {
@@ -69,9 +159,108 @@ function initSteam() {
   }
 }
 
+function aabbOverlap(a, b) {
+  return (
+    a.x < b.x + b.w &&
+    a.x + a.w > b.x &&
+    a.y < b.y + b.h &&
+    a.y + a.h > b.y
+  );
+}
+
+function updatePlayer(dt) {
+  // Horizontal input
+  const moveDir = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+  player.vx = moveDir * MOVE_SPEED;
+  if (moveDir !== 0) {
+    player.facing = moveDir;
+  }
+
+  // Jumping (only when grounded)
+  if (keys.jump && player.onGround) {
+    player.vy = JUMP_SPEED;
+    player.onGround = false;
+  }
+
+  // --- Horizontal movement & solid AABB collision ---
+  player.x += player.vx * dt;
+  for (const obj of SOLID_OBJECTS) {
+    if (aabbOverlap(player, obj)) {
+      if (player.vx > 0) {
+        player.x = obj.x - player.w;
+      } else if (player.vx < 0) {
+        player.x = obj.x + obj.w;
+      }
+      player.vx = 0;
+    }
+  }
+
+  // Outer pocketwatch horizontal boundaries
+  const minX = 128;
+  const maxX = 832 - player.w;
+  if (player.x < minX) player.x = minX;
+  if (player.x > maxX) player.x = maxX;
+
+  // --- Gravity, vertical movement & solid AABB collision ---
+  player.vy += GRAVITY * dt;
+  player.y += player.vy * dt;
+  player.onGround = false;
+
+  for (const obj of SOLID_OBJECTS) {
+    if (aabbOverlap(player, obj)) {
+      if (player.vy > 0) {
+        // Landing on top surface (ground detection)
+        player.y = obj.y - player.h;
+        player.vy = 0;
+        player.onGround = true;
+      } else if (player.vy < 0) {
+        // Hitting underside of a solid platform
+        player.y = obj.y + obj.h;
+        player.vy = 0;
+      }
+    }
+  }
+
+  // Top ceiling boundary inside the watch bezel
+  if (player.y < 32) {
+    player.y = 32;
+    if (player.vy < 0) player.vy = 0;
+  }
+
+  // Ground probe (keeps onGround stable when standing still on a surface)
+  if (!player.onGround && player.vy === 0) {
+    const footProbe = { x: player.x + 2, y: player.y + player.h, w: player.w - 4, h: 2 };
+    for (const obj of SOLID_OBJECTS) {
+      if (aabbOverlap(footProbe, obj)) {
+        player.onGround = true;
+        break;
+      }
+    }
+  }
+
+  // Advance walking leg animation
+  if (player.onGround && Math.abs(player.vx) > 5) {
+    player.walkCycle += dt * 12;
+  } else {
+    player.walkCycle = 0;
+  }
+}
+
 function update(dt) {
   state.elapsedTime += dt;
-  state.gearAngle += dt * 0.4;
+  state.gearAngle += dt * (0.3 + (state.pressure / 100) * 0.6);
+
+  // Update player movement & physics
+  updatePlayer(dt);
+
+  // Update valve rotation & calculate net pressure change
+  let netRate = -1.5; // Gentle natural cooling bleed
+  for (const v of VALVES) {
+    v.angle += (v.targetAngle - v.angle) * Math.min(1, dt * 10);
+    if (v.level === 1) netRate += v.effect * 11;
+    if (v.level === 2) netRate += v.effect * 24;
+  }
+  state.pressure = Math.max(0, Math.min(100, state.pressure + netRate * dt));
 
   // Update steam particles
   for (const p of state.steamParticles) {
@@ -371,8 +560,9 @@ function drawMiniGauge(cx, cy, r) {
   ctx.lineWidth = 3;
   ctx.stroke();
 
-  // Gently oscillating needle
-  const needleAngle = -Math.PI * 0.6 + Math.sin(state.elapsedTime * 1.8) * 0.35;
+  // Live needle driven by state.pressure (0..100)
+  const norm = state.pressure / 100;
+  const needleAngle = -Math.PI * 1.15 + norm * Math.PI * 1.3;
   ctx.beginPath();
   ctx.moveTo(cx, cy);
   ctx.lineTo(cx + Math.cos(needleAngle) * (r - 6), cy + Math.sin(needleAngle) * (r - 6));
@@ -437,12 +627,220 @@ function drawPlatform(x, y, w, h) {
 }
 
 function drawPlatforms() {
-  // Left & right raised catwalks
-  drawPlatform(140, 275, 220, 22);
-  drawPlatform(600, 275, 220, 22);
+  for (const p of PLATFORMS) {
+    drawPlatform(p.x, p.y, p.w, p.h);
+  }
+}
 
-  // Central sterilization bay deck
-  drawPlatform(330, 345, 300, 24);
+// ---------- Interactive Steam Valves ----------
+
+function drawValves() {
+  const nearPlayer = findNearestValveToPlayer();
+  for (const v of VALVES) {
+    const isHovered = state.hoveredValveId === v.id;
+    const isNearby = nearPlayer && nearPlayer.id === v.id;
+    const stateColor = v.level === 0 ? "#7a7060" : v.level === 1 ? "#e0a93e" : v.effect < 0 ? "#4f9fd6" : "#d95a3f";
+
+    ctx.save();
+    ctx.translate(v.x, v.y);
+
+    // Highlight halo when hovered or within keyboard reach
+    if (isHovered || isNearby) {
+      ctx.beginPath();
+      ctx.arc(0, 0, v.r + 7, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(240, 208, 138, 0.7)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    // Mounting stem
+    ctx.fillStyle = THEME.brassDark;
+    ctx.fillRect(-5, v.r - 6, 10, 14);
+
+    // Rotating wheel spokes & rim
+    ctx.save();
+    ctx.rotate(v.angle);
+    ctx.strokeStyle = stateColor;
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.arc(0, 0, v.r - 2, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = THEME.brassLight;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, v.r - 2, 0, Math.PI * 2);
+    ctx.stroke();
+
+    for (let i = 0; i < 4; i++) {
+      const a = (i * Math.PI) / 2;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(Math.cos(a) * (v.r - 2), Math.sin(a) * (v.r - 2));
+      ctx.strokeStyle = THEME.brassLight;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.arc(0, 0, 6, 0, Math.PI * 2);
+    ctx.fillStyle = THEME.brassMid;
+    ctx.fill();
+    ctx.strokeStyle = THEME.enamelIvory;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.restore();
+
+    // Label & state readout above valve
+    ctx.font = "600 10px monospace";
+    ctx.textAlign = "center";
+    ctx.fillStyle = THEME.enamelIvory;
+    ctx.fillText(`${v.label}: ${VALVE_LEVEL_LABELS[v.level]}`, 0, -v.r - 12);
+
+    if (isNearby) {
+      ctx.fillStyle = THEME.brassLight;
+      ctx.fillText("[E / Click]", 0, -v.r - 24);
+    }
+
+    ctx.restore();
+  }
+}
+
+function drawPressureHUD() {
+  const barW = 220;
+  const barH = 14;
+  const x = (GAME_WIDTH - barW) / 2;
+  const y = 66;
+  const pct = state.pressure / 100;
+  const inGreen = state.pressure >= 50 && state.pressure <= 75;
+  const tooHigh = state.pressure > 75;
+  const status = tooHigh ? "HIGH" : inGreen ? "NOMINAL" : "LOW";
+  const fillColor = tooHigh ? "#c94b3b" : inGreen ? "#489965" : "#d9a241";
+
+  ctx.save();
+  ctx.fillStyle = "rgba(18, 15, 11, 0.78)";
+  ctx.strokeStyle = THEME.brassMid;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.roundRect(x - 12, y - 20, barW + 24, 42, 6);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = THEME.enamelIvory;
+  ctx.font = "600 11px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText(`PRESSURE: ${Math.round(state.pressure)}%  (${status})`, GAME_WIDTH / 2, y - 5);
+
+  ctx.fillStyle = "#2b241c";
+  ctx.fillRect(x, y, barW, barH);
+
+  // Target green zone markers (50% - 75%)
+  ctx.fillStyle = "rgba(72, 153, 101, 0.28)";
+  ctx.fillRect(x + barW * 0.5, y, barW * 0.25, barH);
+
+  ctx.fillStyle = fillColor;
+  ctx.fillRect(x, y, barW * pct, barH);
+
+  ctx.strokeStyle = THEME.brassLight;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x, y, barW, barH);
+  ctx.restore();
+}
+
+// ---------- Player Sprite (Clockwork Technician) ----------
+
+function drawPlayer() {
+  const cx = player.x + player.w / 2;
+  const footY = player.y + player.h;
+  const swing = Math.sin(player.walkCycle) * 5;
+
+  ctx.save();
+  ctx.translate(cx, footY);
+  ctx.scale(player.facing, 1);
+
+  // Ground shadow
+  if (player.onGround) {
+    ctx.beginPath();
+    ctx.ellipse(0, 1, 14, 4, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(0, 0, 0, 0.4)";
+    ctx.fill();
+  }
+
+  // Brass wind-up key on back
+  ctx.strokeStyle = THEME.brassLight;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(-11, -24);
+  ctx.lineTo(-19, -24);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(-21, -27, 3.5, 0, Math.PI * 2);
+  ctx.arc(-21, -21, 3.5, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Legs
+  ctx.strokeStyle = THEME.steelDark;
+  ctx.lineWidth = 6;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(-5, -14);
+  ctx.lineTo(-5 + (player.onGround ? swing : -4), -2);
+  ctx.moveTo(5, -14);
+  ctx.lineTo(5 - (player.onGround ? swing : -4), -2);
+  ctx.stroke();
+
+  // Brass boots
+  ctx.fillStyle = THEME.brassMid;
+  ctx.beginPath();
+  ctx.arc(-4 + (player.onGround ? swing : -4), -1, 4, 0, Math.PI * 2);
+  ctx.arc(6 - (player.onGround ? swing : -4), -1, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Torso (blued-steel coat with brass trim)
+  ctx.fillStyle = THEME.bluedSteel;
+  ctx.strokeStyle = THEME.brassLight;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(-11, -33, 22, 22, 5);
+  ctx.fill();
+  ctx.stroke();
+
+  // Chest pressure button
+  ctx.beginPath();
+  ctx.arc(2, -23, 3.5, 0, Math.PI * 2);
+  ctx.fillStyle = THEME.enamelIvory;
+  ctx.fill();
+  ctx.strokeStyle = THEME.brassDark;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Arm
+  ctx.strokeStyle = THEME.copperMid;
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(4, -29);
+  ctx.lineTo(10 - (player.onGround ? swing * 0.6 : 2), -18);
+  ctx.stroke();
+
+  // Brass diving-watch helmet head
+  ctx.beginPath();
+  ctx.arc(0, -40, 10.5, 0, Math.PI * 2);
+  ctx.fillStyle = THEME.brassMid;
+  ctx.fill();
+  ctx.strokeStyle = THEME.brassLight;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Glowing sapphire visor lens
+  ctx.beginPath();
+  ctx.arc(4.5, -40, 4.2, 0, Math.PI * 2);
+  ctx.fillStyle = "#5ec8f2";
+  ctx.fill();
+  ctx.strokeStyle = THEME.steelDark;
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  ctx.restore();
 }
 
 // ---------- Steam Particles ----------
@@ -464,13 +862,16 @@ function render() {
   drawSteamPipes();
   drawSteam();
   drawPlatforms();
+  drawValves();
+  drawPlayer();
+  drawPressureHUD();
 
-  // Subtle title plaque at bottom-center of canvas
+  // Subtle title & controls plaque at bottom-center of canvas
   ctx.fillStyle = THEME.enamelIvory;
   ctx.font = "600 13px Georgia, serif";
   ctx.textAlign = "center";
   ctx.fillText(
-    "STERILIZATION VAULT  •  PRESSURE NOMINAL",
+    "A/D or ←/→ Move  •  W/↑/Space Jump  •  E or Click Valve to Cycle",
     GAME_WIDTH / 2,
     468
   );
@@ -490,10 +891,51 @@ function gameLoop(timestamp) {
   state.rafId = requestAnimationFrame(gameLoop);
 }
 
+function handleKeyDown(e) {
+  if (e.code === "ArrowLeft" || e.code === "KeyA") {
+    keys.left = true;
+  } else if (e.code === "ArrowRight" || e.code === "KeyD") {
+    keys.right = true;
+  } else if (e.code === "ArrowUp" || e.code === "KeyW" || e.code === "Space") {
+    keys.jump = true;
+    e.preventDefault();
+  } else if (e.code === "KeyE" && !e.repeat) {
+    const valve = findNearestValveToPlayer();
+    if (valve) cycleValve(valve);
+  }
+}
+
+function handleMouseMove(e) {
+  const pt = getCanvasPoint(e);
+  const valve = findValveAt(pt.x, pt.y);
+  state.hoveredValveId = valve ? valve.id : null;
+  canvas.style.cursor = valve ? "pointer" : "default";
+}
+
+function handleMouseDown(e) {
+  const pt = getCanvasPoint(e);
+  const valve = findValveAt(pt.x, pt.y);
+  if (valve) cycleValve(valve);
+}
+
+function handleKeyUp(e) {
+  if (e.code === "ArrowLeft" || e.code === "KeyA") {
+    keys.left = false;
+  } else if (e.code === "ArrowRight" || e.code === "KeyD") {
+    keys.right = false;
+  } else if (e.code === "ArrowUp" || e.code === "KeyW" || e.code === "Space") {
+    keys.jump = false;
+  }
+}
+
 function startGame() {
   configureCanvas();
   initSteam();
   window.addEventListener("resize", configureCanvas);
+  window.addEventListener("keydown", handleKeyDown);
+  window.addEventListener("keyup", handleKeyUp);
+  canvas.addEventListener("mousemove", handleMouseMove);
+  canvas.addEventListener("mousedown", handleMouseDown);
   state.lastFrameTime = 0;
   state.rafId = requestAnimationFrame(gameLoop);
 }
